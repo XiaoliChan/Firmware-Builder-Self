@@ -1,141 +1,111 @@
 # Firmware-Builder-Self
 
-Personal OpenWrt firmware build repository — GitHub Actions + **seed config
-mode** (modeled after
-[Qualcommax_NSS_Builder](https://github.com/JuliusBairaktaris/Qualcommax_NSS_Builder)'s
-`devices/*/config` → `make defconfig` approach).
+Personal OpenWrt firmware builder powered by GitHub Actions and **seed configs** (modeled after [Qualcommax_NSS_Builder](https://github.com/JuliusBairaktaris/Qualcommax_NSS_Builder)'s `seed -> make defconfig` workflow).
 
 ## Build Targets
 
-| Device | Role | Source / Branch | Target | Seed |
-|---|---|---|---|---|
-| x86 box | Main router (gateway) | [immortalwrt](https://github.com/immortalwrt/immortalwrt) `master` | x86/64 generic | `configs/x86.seed` |
-| JDCloud RE-SP-01B | Wireless AP | same | ramips/mt7621 | `configs/jdcloud.seed` |
-| Redmi AX6 | Wireless AP (PPE wired offload + NSS Wi-Fi offload) | [openwrt-ppe-nss](https://github.com/JuliusBairaktaris/openwrt-ppe-nss) `ppe-nss` | qualcommax/ipq807x | `configs/redmi-ax6-ppe-nss.seed` |
+| Device | Role | Source / Branch | Target | Seed | Overlay | Flashable Image |
+|---|---|---|---|---|---|---|
+| x86-64 box | Main router (gateway) | [immortalwrt](https://github.com/immortalwrt/immortalwrt) `master` | `x86/64` generic | `configs/x86.seed` | `configs/immortalwrt.files/` | `immortalwrt-x86-64-generic-ext4-combined-efi.img.gz` |
+| JDCloud RE-SP-01B | Wireless AP | [immortalwrt](https://github.com/immortalwrt/immortalwrt) `master` | `ramips/mt7621` | `configs/jdcloud.seed` | `configs/immortalwrt.files/` | `*-squashfs-sysupgrade.bin` |
+| Redmi AX6 | Wireless AP (PPE + NSS Wi-Fi) | [openwrt-ppe-nss](https://github.com/JuliusBairaktaris/openwrt-ppe-nss) `ppe-nss` (Linux 7.3) | `qualcommax/ipq807x` | `configs/redmi-ax6-ppe-nss.seed` | `configs/redmi-ax6-ppe-nss.files/` | `*-squashfs-sysupgrade.bin` (sysupgrade-only) |
 
-The Redmi AX6 line follows the Builder's `ppe-nss` flavour: wired offload
-runs in the PPE through in-kernel interfaces (fw4 flowtable, switchdev, tc
-qdisc offload), and the NSS firmware takes only the Wi-Fi data path
-(`kmod-nss-wifi-drv`, on by default). Toolchain/hardening options and the
-PPE QoS stack (qca-ppe-qos + its LuCI page from the Builder's luci fork,
-tc-tiny, sched kmods, DCB) come from the Builder's `devices/common/config`
-+ upstream `seeds/qualcommax-nss-wifi.seed`; `patches/feeds/packages/`
-repins sqm-scripts to the `hw_ppe` fork that drives the PPE port shaper.
-The old vendor-NSS line (qca-nss-drv/ECM/sqm-nss) was archived upstream and
-dropped here along with the switch.
+> **Flashing note**: All targets ship with OpenSSH (Dropbear removed; root login enabled via `etc/ssh/sshd_config.d/10-root-login.conf`). The Redmi AX6 build produces sysupgrade images only — install stock OpenWrt first if you are not already running it.
 
 ## How It Works
 
+```text
+configs/<name>.seed ────────┐
+configs/feeds.<line> ───────┤
+patches/feeds/<line>/ ──────┼─▶ scripts/prepare-build.sh
+configs/<line>.files/ ──────┘        │
+                                     ├─ 1. Inject custom feeds into feeds.conf (--prepend / append, idempotent)
+                                     ├─ 2. Apply scoped feed patches: patches/feeds/<line>/<feed>/*.patch
+                                     ├─ 3. Copy seed → .config and run make defconfig
+                                     ├─ 4. Hard check: fail if any explicit =y symbol in seed was dropped
+                                     ├─ 5. Disable CONFIG_FEED_* for non-default custom feeds
+                                     └─ 6. Rsync --files overlay into source tree files/
 ```
-configs/<name>.seed ──┐
-configs/feeds.<line> ─┤→ scripts/prepare-build.sh
-patches/feeds/<line>/ ─┘         │
-                                 ├─ 1. inject feeds into feeds.conf (--prepend = top priority / append, idempotent)
-                                 ├─ 2. feed patches (patches/feeds/<line>/<feed>/*.patch, scoped per build line;
-                                 │     apply / skip-if-applied / fail)
-                                 ├─ 3. seed → .config → make defconfig (dependencies resolved automatically)
-                                 ├─ 4. hard check: every explicit =y symbol in the seed must survive,
-                                 │     otherwise the build fails with a list
-                                 └─ 5. disable CONFIG_FEED_* for custom feeds (kept out of image distfeeds)
+
+- **Intent-only seeds**: Seeds declare only target/profile choices, toolchain/hardening options, and desired packages; `make defconfig` resolves dependencies automatically across upstream updates.
+- **Hard symbol verification**: Kconfig silently drops renamed symbols or entries with unmet dependencies. `prepare-build.sh` asserts every explicit `=y` line in the seed survives in `.config` and aborts with the missing list if not.
+
+## CI Workflows & Caching
+
+| Workflow | Devices | Push Trigger Paths | Release Tags |
+|---|---|---|---|
+| `.github/workflows/immortalwrt.yml` | `x86-64`, `jdcloud-re-sp-01b` | `configs/x86.seed`, `configs/jdcloud.seed`, `configs/feeds.immortalwrt`, `configs/immortalwrt.files/**`, `patches/feeds/immortalwrt/**`, `scripts/**`, workflow file | `immortalwrt-<device>-<YYYYMMDD>` |
+| `.github/workflows/ppe-nss-redmi-ax6.yml` | `redmi-ax6` | `configs/redmi-ax6-ppe-nss.*`, `configs/feeds.nss`, `patches/feeds/ax6/**`, `scripts/**`, workflow file | `ppe-nss-redmi-ax6-<YYYYMMDD>` |
+
+- **Triggers**: Automatic on scoped pushes to `main`, or manual via `workflow_dispatch`. Changes to one build line do not trigger the other.
+- **Caching**:
+  - `dl/` is cached incrementally per device and saved right after `make download` only when new tarballs are fetched (`grew == 1`).
+  - `.ccache` is keyed by `HEAD:toolchain` tree hash + toolchain `.config` options + host `gcc`/`as` versions, saved with `if: always()` (`CCACHE_MAXSIZE=3G` per device to stay comfortably within GitHub's 10 GB repo cache quota).
+  - Prebuilt `staging_dir`/`build_dir` toolchain caches are intentionally omitted (timestamp invalidation on fresh checkouts forces rebuilds anyway while exhausting the cache quota).
+- **Build times** (4-core `ubuntu-26.04` runners): ~1.2–1.5h cold, ~50min–1.2h with warm `ccache`.
+- **Traceability**: Every Release includes both the build seed and the resolved `config-full.defconfig`.
+
+## Redmi AX6 (`ppe-nss`) Notes
+
+The IPQ807x SoC uses three layers on this build line:
+
+- **EDMA** — Ethernet DMA driver (mainline OpenWrt; moves CPU-bound packets).
+- **PPE** — Switch-side hardware flow-table engine (mainline OpenWrt; handles wired routing/NAT via fw4 flowtable, bridging/multicast snooping via switchdev, and wired SQM via `tc` qdisc offload + `qca-ppe-qos` + `sqm-scripts` `hw_ppe` fork).
+- **NSS** — Dedicated acceleration cores running closed firmware (`nss-firmware` 12.5 default, 11.4 bundled) via `nss-wifi-drv` for Wi-Fi data-path offload only. The legacy vendor NSS stack (`qca-nss-drv`/ECM/`sqm-nss`) was archived upstream and dropped.
+
+Useful runtime toggles on the AX6:
+
+```sh
+# Disable NSS Wi-Fi offload
+uci set nss-wifi.general.offload='0' && uci commit nss-wifi && reboot
+
+# Switch NSS firmware to 11.4 (required for 802.11s mesh)
+uci set nss-wifi.general.firmware='11.4' && uci commit nss-wifi && reboot
 ```
 
-**Seeds express intent only** (which packages, partition sizes, memory
-profiles); dependency resolution is left to `make defconfig` — reruns after
-upstream updates pick up changes automatically, so configs never go stale.
+**Intentional differences from upstream `Qualcommax_NSS_Builder`**:
+- Single-device self-use build: omits `CONFIG_ALL_KMODS`, `CONFIG_ALL_NONSHARED`, `CONFIG_IB`, custom kmod APK feeds/GitHub Pages, `luci-app-bcp38`, and `999-QOL_config`.
+- Sets `CONFIG_RUST_TOOLCHAIN_NONE=y` (under `CONFIG_RUST_TOOLCHAINOPTS=y`): disables kernel/host Rust so Linux 7.3 + `EXPERIMENTAL=y` does not pull in `tools/llvm-bpf` and `tools/rust`/`bindgen` (~1.5h build overhead) for zero Rust packages in this image, while saving ~116 KB of kernel size.
+- Syncs upstream `lib/upgrade/keep-apk-conffiles.sh` so runtime-created conffiles tracked by `apk` survive `sysupgrade`.
 
-**The hard check is the safety net**: Kconfig silently drops symbols that
-were renamed or whose dependencies are unmet. The script verifies every
-explicit `=y` line from the seed against the final `.config` and fails with
-a named list otherwise — a build that quietly omits a package never ships.
+## Modifying Configs
 
-## Triggers and Artifacts
-
-- **push to main** (changes under `configs/**`, `scripts/**`, or the workflow
-  files) or manual **Run workflow** (`workflow_dispatch`)
-- All three devices build in parallel; first run ~2–3.5h (toolchain from
-  scratch), 30min–1.5h once caches are warm
-- `dl/` and toolchain are cached **weekly** (actions/cache, restore + save
-  with `if: always()` — a failed run still keeps its caches)
-- Artifacts on every run + automatic **Releases** (tags:
-  `immortalwrt-<device>-<date>` / `ppe-nss-redmi-ax6-<date>`), each release
-  carries the final full `.config` (`config-full.defconfig`) and the seed it
-  was built from, for traceability
-
-The flashable file in each release is the `*-squashfs-sysupgrade.bin` (the
-Redmi AX6 line is sysupgrade-only — no factory/initramfs; you must already
-run OpenWrt to flash it).
-
-## Changing the Configuration
-
-1. Edit `configs/*.seed` directly (each file's header documents its origin
-   and trade-offs)
-2. Push → automatic build; to verify symbols locally first:
+1. Edit the relevant `configs/*.seed` file directly (file headers document origin and trade-offs).
+2. To verify symbols locally before pushing:
    ```sh
-   cd ~/immortalwrt            # any OpenWrt build tree
-   cp <seed> .config && make defconfig
+   cd ~/openwrt
+   cp <repo>/configs/<name>.seed .config && make defconfig
    ```
-3. To explore with menuconfig: `cp seed .config && make menuconfig` in a real
-   checkout, then compare with `scripts/diffconfig.sh` and write **only the
-   intent-level differences** back into the seed — never copy the whole
-   file, or you regress to the full-config mode
+3. To explore options interactively: run `make menuconfig`, inspect minimal deltas with `./scripts/diffconfig.sh`, and copy **only intent-level lines** back into the seed.
 
-Per-seed provenance:
-- `configs/x86.seed` — distilled from `reference/immortalwrt-x86.config`
-  (a 403-package snapshot); passwall runs in nftables mode, splitting via
-  v2ray-geoip/geosite
-- `configs/jdcloud.seed` — distilled from
-  `reference/immortalwrt-jdcloud-selector.txt` (package list; all 47
-  packages hit); EIP93 hardware crypto. Note mt7621 is a ramips subtarget
-- `configs/redmi-ax6-ppe-nss.seed` — ppe-nss offload stack as shipped by
-  the Builder (PPE wired + NSS Wi-Fi); user picks (wpad-openssl /
-  luci-app-dawn / luci-app-statistics / ops tools) distilled from
-  `reference/openwrt-ipq-redmi-ax6.config` (legacy qosmio main-nss era)
+Seed provenance (archived originals live under `reference/`):
+- `configs/x86.seed` — distilled from `reference/immortalwrt-x86.config` (nftables Passwall + v2ray-geoip/geosite, AdGuardHome, ZeroTier, USB storage).
+- `configs/jdcloud.seed` — distilled from `reference/immortalwrt-jdcloud-selector.txt` (mt7621 AP, EIP93 hardware crypto, `wpad-openssl`, `apk-openssl`).
+- `configs/redmi-ax6-ppe-nss.seed` — Builder `ppe-nss` offload/toolchain stack + user picks (`wpad-openssl`, `dawn`, `collectd`, ops tools) from `reference/openwrt-ipq-redmi-ax6.config`.
 
-## Layout
+## Repository Layout
 
-```
+```text
 ├── .github/workflows/
-│   ├── immortalwrt.yml      # x86-64 + jdcloud matrix
-│   └── ppe-nss-redmi-ax6.yml # single device
-├── configs/                 # active configuration (seeds + feed injections)
-├── patches/feeds/<line>/    # feed patches, scoped per build line (ax6 / immortalwrt)
-├── scripts/prepare-build.sh # shared preparation script
-└── reference/               # original source files (archive only, not built)
+│   ├── immortalwrt.yml              # x86-64 + jdcloud matrix
+│   └── ppe-nss-redmi-ax6.yml        # Redmi AX6 single-device pipeline
+├── configs/
+│   ├── x86.seed                     # ImmortalWrt x86-64 seed
+│   ├── jdcloud.seed                 # ImmortalWrt JDCloud RE-SP-01B seed
+│   ├── redmi-ax6-ppe-nss.seed       # openwrt-ppe-nss Redmi AX6 seed
+│   ├── feeds.immortalwrt            # passwall feeds (prepended)
+│   ├── feeds.nss                    # nss-firmware + luci-app-ppe-qos feeds
+│   ├── immortalwrt.files/           # rootfs overlay for ImmortalWrt line
+│   └── redmi-ax6-ppe-nss.files/     # rootfs overlay for AX6 line (SSH + apk conffiles)
+├── patches/feeds/<line>/<feed>/     # scoped feed patches (ax6 / immortalwrt)
+├── scripts/prepare-build.sh         # shared build preparation & hard-check script
+└── reference/                       # archived baseline configs (not used in builds)
 ```
-
-## Background: PPE vs NSS vs EDMA
-
-The IPQ807x SoC has two parallel hardware acceleration paths plus one shared
-transport:
-
-- **EDMA** — the Ethernet DMA driver (the mover; every packet that needs the
-  CPU passes through it; already in openwrt mainline)
-- **PPE** — the switch-side flow-table engine (hardware forwarding/NAT, fully
-  open source; in mainline since
-  [PR #22381](https://github.com/openwrt/openwrt/pull/22381), with the
-  flowtable/tc/switchdev offload interfaces landing via
-  [PR #24806](https://github.com/openwrt/openwrt/pull/24806))
-- **NSS** — dedicated acceleration cores + closed firmware blob (highest
-  throughput ceiling). The vendor host stack (qca-nss-drv/ECM/NSS qdiscs)
-  is archived; what survives is `nss-wifi-drv`, a small host driver that
-  boots the firmware and hands it the ath11k rings — Wi-Fi data-path
-  offload only, which is what this repo's AX6 line uses on top of the PPE
-
-The Redmi AX6 serves as an AP: bridging and routed flows run in the PPE,
-and the Wi-Fi data path runs on the NSS cores.
 
 ## Upstream References
 
-- https://github.com/immortalwrt/immortalwrt — ImmortalWrt master
-- https://github.com/JuliusBairaktaris/openwrt-ppe-nss — OpenWrt main + PPE
-  drivers + NSS Wi-Fi offload (branch `ppe-nss`; the wiki's
-  [Migrating from edma-nss](https://github.com/JuliusBairaktaris/openwrt-ppe-nss/wiki/Migrating-from-edma-nss)
-  covers the old→new transition)
-- https://github.com/JuliusBairaktaris/Qualcommax_NSS_Builder — reference
-  implementation for the seed mode and the ppe-nss image recipe
-  (`docs/CUSTOMIZE.md` is worth a read)
-- https://github.com/JuliusBairaktaris/nss-packages — NSS firmware feed
-  (branch `ppe-nss`), and
-  [JuliusBairaktaris/luci](https://github.com/JuliusBairaktaris/luci)
-  (branch `luci-app-ppe-qos`) standing in for the luci feed
-- passwall feeds: see `configs/feeds.immortalwrt`
+- [immortalwrt/immortalwrt](https://github.com/immortalwrt/immortalwrt) — ImmortalWrt `master`
+- [JuliusBairaktaris/openwrt-ppe-nss](https://github.com/JuliusBairaktaris/openwrt-ppe-nss) — OpenWrt main + PPE drivers + NSS Wi-Fi offload (`ppe-nss`; see [Migrating from edma-nss](https://github.com/JuliusBairaktaris/openwrt-ppe-nss/wiki/Migrating-from-edma-nss))
+- [JuliusBairaktaris/Qualcommax_NSS_Builder](https://github.com/JuliusBairaktaris/Qualcommax_NSS_Builder) — Reference seed-mode & `ppe-nss` build recipes
+- [JuliusBairaktaris/nss-packages](https://github.com/JuliusBairaktaris/nss-packages) (`ppe-nss`) & [JuliusBairaktaris/luci](https://github.com/JuliusBairaktaris/luci) (`luci-app-ppe-qos`) — AX6 custom feeds
+- Passwall feeds: see [`configs/feeds.immortalwrt`](configs/feeds.immortalwrt)

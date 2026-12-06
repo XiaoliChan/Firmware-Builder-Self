@@ -13,7 +13,7 @@ on:
       - 'configs/jdcloud.seed'
       - 'configs/feeds.immortalwrt'
       - 'configs/immortalwrt.files/**'
-      - 'patches/**' # patches/feeds/packages 是共用默认 feed 的补丁,失效会挂本线的 seed 步骤
+      - 'patches/feeds/immortalwrt/**'
       - 'scripts/**'
       - '.github/workflows/immortalwrt.yml'
 
@@ -41,16 +41,18 @@ jobs:
           - device: x86-64
             seed: configs/x86.seed
             target_dir: x86/64
+            image_glob: 'immortalwrt-x86-64-generic-ext4-combined-efi.img.gz'
           - device: jdcloud-re-sp-01b
             seed: configs/jdcloud.seed
             target_dir: ramips/mt7621
+            image_glob: ''
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update || true
-          sudo apt-get install -y build-essential clang flex bison gawk \
+          sudo apt-get -o Acquire::Retries=5 update || true
+          sudo apt-get -o Acquire::Retries=5 install -y build-essential clang flex bison gawk \
             gettext git libncurses-dev libssl-dev python3-setuptools \
             rsync swig unzip zlib1g-dev
 
@@ -72,30 +74,38 @@ jobs:
       - name: Clone ImmortalWrt
         run: git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" immortalwrt
 
-      - name: Compute cache week
-        id: week
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore dl/ cache
-        uses: actions/cache/restore@v4
-        with:
-          path: immortalwrt/dl
-          key: dl-${{ matrix.device }}-${{ steps.week.outputs.week }}
-          restore-keys: dl-${{ matrix.device }}-
-
-      - name: Restore toolchain cache (weekly)
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            immortalwrt/staging_dir/toolchain*
-            immortalwrt/staging_dir/host*
-            immortalwrt/build_dir/toolchain*
-            immortalwrt/build_dir/host*
-          key: toolchain-${{ matrix.device }}-${{ steps.week.outputs.week }}
-          restore-keys: toolchain-${{ matrix.device }}-
-
       - name: seed → .config
         run: bash scripts/prepare-build.sh "${{ matrix.seed }}" immortalwrt configs/feeds.immortalwrt --prepend --files configs/immortalwrt.files --patches-scope immortalwrt
+
+      # 对齐 ppe-nss 线与上游 Builder:移除无效的 toolchain 目录缓存(mtime 倒挂导致仍会重编且
+      # 挤爆 10GB 仓库缓存配额),只留 dl/ 增量缓存 + ccache。
+      - name: Restore dl/ cache
+        uses: actions/cache/restore@v6
+        with:
+          path: immortalwrt/dl
+          key: dl-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: dl-${{ matrix.device }}-
+
+      - name: Download sources
+        id: download
+        working-directory: immortalwrt
+        run: |
+          mkdir -p dl
+          before=$(find dl -maxdepth 1 -type f | wc -l)
+          for attempt in 1 2 3; do
+            make download -j"$(nproc)" && break
+            [[ $attempt -lt 3 ]] || { echo "::error::make download failed after $attempt attempts"; exit 1; }
+            echo "Download attempt $attempt failed; retrying..."
+            sleep 5
+          done
+          echo "grew=$(($(find dl -maxdepth 1 -type f | wc -l) > before))" >>"$GITHUB_OUTPUT"
+
+      - name: Save dl/ cache
+        if: steps.download.outputs.grew == 1
+        uses: actions/cache/save@v6
+        with:
+          path: immortalwrt/dl
+          key: dl-${{ matrix.device }}-${{ github.run_id }}
 
       # ccache key 覆盖所有工具链输入(上游 Builder 同款):toolchain 目录树哈希 +
       # 工具链相关 config 行 + 本机 gcc/as 版本,任一变化都从空缓存开始
@@ -111,15 +121,11 @@ jobs:
           echo "prefix=ccache-${{ matrix.device }}-$sum-" >>"$GITHUB_OUTPUT"
 
       - name: Restore ccache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: immortalwrt/.ccache
           key: ${{ steps.ccache.outputs.prefix }}${{ github.run_id }}
           restore-keys: ${{ steps.ccache.outputs.prefix }}
-
-      - name: Download sources
-        working-directory: immortalwrt
-        run: make download -j"$(nproc)"
 
       # COMPILERCHECK=content:ccache 默认只看编译器版本号,自建 GCC 小改不动版本号会误命中
       - name: Build
@@ -129,34 +135,13 @@ jobs:
           CCACHE_MAXSIZE: 3G
         run: |
           make -j"$(nproc)" || make -j1 V=s
-          immortalwrt/staging_dir/host/bin/ccache -s || true
-
-      # 失败也保存:restore/save 拆分 + if: always(),
-      # 编了几小时后挂在收集/上传步骤不再丢 toolchain/dl 缓存。
-      # save 在 key 已存在时自动跳过(缓存条目不可变,周 key 语义不变)。
-      - name: Save dl/ cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: immortalwrt/dl
-          key: dl-${{ matrix.device }}-${{ steps.week.outputs.week }}
-
-      - name: Save toolchain cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            immortalwrt/staging_dir/toolchain*
-            immortalwrt/staging_dir/host*
-            immortalwrt/build_dir/toolchain*
-            immortalwrt/build_dir/host*
-          key: toolchain-${{ matrix.device }}-${{ steps.week.outputs.week }}
+          CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -s || true
 
       # 每次构建存独立 key(避免并发 matrix 抢同一条目),restore-keys 前缀取最新;
       # 旧条目靠 GitHub 7 天未用/配额 LRU 回收
       - name: Save ccache
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: immortalwrt/.ccache
           key: ${{ steps.ccache.outputs.prefix }}${{ github.run_id }}
@@ -164,15 +149,21 @@ jobs:
       - name: Collect images
         run: |
           out="out/${{ matrix.device }}"
+          src="immortalwrt/bin/targets/${{ matrix.target_dir }}"
           mkdir -p "$out"
-          find "immortalwrt/bin/targets/${{ matrix.target_dir }}" -maxdepth 1 -type f \
-            -exec cp {} "$out"/ \;
+          if [[ -n "${{ matrix.image_glob }}" ]]; then
+            find "$src" -maxdepth 1 -type f -name "${{ matrix.image_glob }}" -exec cp {} "$out"/ \;
+            [[ $(find "$out" -maxdepth 1 -type f | wc -l) -gt 0 ]] || { echo "::error::no image matching ${{ matrix.image_glob }}"; exit 1; }
+            grep -F "$(basename "$(find "$out" -maxdepth 1 -type f | head -n1)")" "$src/sha256sums" >"$out/sha256sums.txt" || true
+          else
+            find "$src" -maxdepth 1 -type f -exec cp {} "$out"/ \;
+          fi
           cp immortalwrt/.config "$out/config-full.defconfig"
           cp "${{ matrix.seed }}" "$out/"
           ls -lh "$out"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: immortalwrt-${{ matrix.device }}
           path: out/
@@ -188,4 +179,9 @@ jobs:
               --notes "seed: ${{ matrix.seed }} @ ${{ github.sha }}
           upstream: immortalwrt $UPSTREAM_REF (HEAD at build time)"
           fi
-          gh release upload "$tag" "out/${{ matrix.device }}/*" --clobber
+          for attempt in 1 2 3; do
+            gh release upload "$tag" "out/${{ matrix.device }}/*" --clobber && break
+            [[ $attempt -lt 3 ]] || { echo "::error::release upload failed after $attempt attempts"; exit 1; }
+            echo "::warning::release upload attempt $attempt failed; retrying..."
+            sleep 15
+          done

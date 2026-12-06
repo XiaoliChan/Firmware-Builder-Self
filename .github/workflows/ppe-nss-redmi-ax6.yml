@@ -1,6 +1,6 @@
 name: Build ppe-nss Redmi AX6
 
-# openwrt-ppe-nss@ppe-nss(OpenWrt main 6.18 + 主线 qca_ppe/qca_edma 驱动)+ nss-packages@ppe-nss
+# openwrt-ppe-nss@ppe-nss(OpenWrt main 7.3 + 主线 qca_ppe/qca_edma 驱动)+ nss-packages@ppe-nss
 # (nss-firmware)+ luci fork(luci-app-qca-ppe-qos)。模型:有线 offload 走 PPE(fw4 flowtable /
 # switchdev / tc),Wi-Fi 数据面走 NSS 固件(nss-wifi-drv,默认开,uci nss-wifi.general.offload 可关)。
 # 单设备 redmi_ax6,sysupgrade-only;seed 模式同 immortalwrt.yml。
@@ -8,8 +8,8 @@ name: Build ppe-nss Redmi AX6
 #
 # 与上游 build-flavour.yml 的刻意差异(他们的多用户基建,单设备自用不抄):
 #   per-release kmod feed 发布 GitHub Pages + /etc/ppe-release + APK 签名、
-#   ALL_KMODS/ImageBuilder 产物、ccache(我们用 toolchain 周缓存)、check-updates 跳过。
-# 其余构建步骤(feeds/patch/符号校验/IGNORE_ERRORS/重试下载)与上游一致。
+#   ALL_KMODS/ALL_NONSHARED/ImageBuilder 产物、check-updates 跳过。
+# 其余构建步骤(apt 重试/dl 增量缓存/ccache/feeds/patch/符号校验/IGNORE_ERRORS/重试下载)与上游一致。
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ on:
       - 'configs/redmi-ax6-ppe-nss.seed'
       - 'configs/redmi-ax6-ppe-nss.files/**'
       - 'configs/feeds.nss'
-      - 'patches/**'
+      - 'patches/feeds/ax6/**'
       - 'scripts/**'
       - '.github/workflows/ppe-nss-redmi-ax6.yml'
 
@@ -43,8 +43,8 @@ jobs:
     steps:
       - name: Install build dependencies
         run: |
-          sudo apt-get update || true
-          sudo apt-get install -y bzip2 g++ gawk gcc git glibc-source libncurses-dev make rsync
+          sudo apt-get -o Acquire::Retries=5 update || true
+          sudo apt-get -o Acquire::Retries=5 install -y bzip2 g++ gawk gcc git glibc-source libncurses-dev make rsync
 
       - name: Free disk space
         # 完整配方,与 immortalwrt.yml 一致(防 Go/LTO 大件爆盘)
@@ -73,35 +73,52 @@ jobs:
           fetch-depth: 1
           path: openwrt
 
-      - name: Compute cache week
-        id: week
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: seed → .config
+        run: bash scripts/prepare-build.sh configs/redmi-ax6-ppe-nss.seed openwrt configs/feeds.nss --files configs/redmi-ax6-ppe-nss.files --patches-scope ax6
 
-      # key 换新线前缀,restore-keys 兜到旧 nss-redmi-ax6 缓存,首次构建不全冷启
+      - name: Set reproducible-build env
+        working-directory: openwrt
+        run: |
+          {
+            echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)"
+            echo "TZ=UTC"
+            echo "LC_ALL=C"
+            echo "KBUILD_BUILD_USER=builder"
+            echo "KBUILD_BUILD_HOST=github"
+          } >>"$GITHUB_ENV"
+
+      # 对齐上游 build-flavour.yml:不再缓存 3.3GB 的 staging_dir/build_dir(checkout 后 mtime 倒挂
+      # 导致 tools/toolchain 依然从头全编,且挤爆 10GB 仓库缓存配额把 dl/ccache 提前淘汰)。
+      # dl/ 按增量 grew==1 即时落盘;ccache 负责加速内核与包编译。
       - name: Restore dl/ cache
         uses: actions/cache/restore@v6
         with:
           path: openwrt/dl
-          key: dl-ppe-nss-redmi-ax6-${{ steps.week.outputs.week }}
+          key: dl-ppe-nss-redmi-ax6-${{ github.run_id }}
           restore-keys: |
             dl-ppe-nss-redmi-ax6-
             dl-nss-redmi-ax6-
 
-      - name: Restore toolchain cache (weekly)
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            openwrt/staging_dir/toolchain*
-            openwrt/staging_dir/host*
-            openwrt/build_dir/toolchain*
-            openwrt/build_dir/host*
-          key: toolchain-ppe-nss-redmi-ax6-${{ steps.week.outputs.week }}
-          restore-keys: |
-            toolchain-ppe-nss-redmi-ax6-
-            toolchain-nss-redmi-ax6-
+      - name: Download sources
+        id: download
+        working-directory: openwrt
+        run: |
+          mkdir -p dl
+          before=$(find dl -maxdepth 1 -type f | wc -l)
+          for attempt in 1 2 3; do
+            make download -j"$(nproc)" V=s && break
+            [[ $attempt -lt 3 ]] || { echo "::error::make download failed after $attempt attempts"; exit 1; }
+            echo "Download attempt $attempt failed; retrying..."
+            sleep 5
+          done
+          echo "grew=$(($(find dl -maxdepth 1 -type f | wc -l) > before))" >>"$GITHUB_OUTPUT"
 
-      - name: seed → .config
-        run: bash scripts/prepare-build.sh configs/redmi-ax6-ppe-nss.seed openwrt configs/feeds.nss --files configs/redmi-ax6-ppe-nss.files --patches-scope ax6
+      - name: Save dl/ cache
+        if: steps.download.outputs.grew == 1
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/dl
+          key: dl-ppe-nss-redmi-ax6-${{ github.run_id }}
 
       # ccache key 覆盖所有工具链输入(上游 Builder 同款):toolchain 目录树哈希 +
       # 工具链相关 config 行 + 本机 gcc/as 版本,任一变化都从空缓存开始
@@ -123,28 +140,9 @@ jobs:
           key: ${{ steps.ccache.outputs.prefix }}${{ github.run_id }}
           restore-keys: ${{ steps.ccache.outputs.prefix }}
 
-      - name: Set reproducible-build env
-        working-directory: openwrt
-        run: |
-          {
-            echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)"
-            echo "TZ=UTC"
-            echo "LC_ALL=C"
-            echo "KBUILD_BUILD_USER=builder"
-            echo "KBUILD_BUILD_HOST=github"
-          } >>"$GITHUB_ENV"
-
-      - name: Download sources
-        working-directory: openwrt
-        run: |
-          for attempt in 1 2 3; do
-            make download -j"$(nproc)" V=s && break
-            echo "Download attempt $attempt failed; retrying..."
-            sleep 5
-          done
-
       # IGNORE_ERRORS=m 与上游一致:=m 的包失败跳过不阻塞;镜像内 =y 的包照样硬失败
       # COMPILERCHECK=content:ccache 默认只看编译器版本号,自建 GCC 小改不动版本号会误命中
+      # 三台设备共享 10GB 仓库缓存配额,CCACHE_MAXSIZE 保持 3G 避免互相挤出
       - name: Build
         working-directory: openwrt
         env:
@@ -152,26 +150,7 @@ jobs:
           CCACHE_MAXSIZE: 3G
         run: |
           make -j"$(nproc)" IGNORE_ERRORS=m || make -j1 V=s IGNORE_ERRORS=m
-          staging_dir/host/bin/ccache -s || true
-
-      # 失败也保存(同 immortalwrt.yml 的拆分模式)
-      - name: Save dl/ cache
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: openwrt/dl
-          key: dl-ppe-nss-redmi-ax6-${{ steps.week.outputs.week }}
-
-      - name: Save toolchain cache
-        if: always()
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            openwrt/staging_dir/toolchain*
-            openwrt/staging_dir/host*
-            openwrt/build_dir/toolchain*
-            openwrt/build_dir/host*
-          key: toolchain-ppe-nss-redmi-ax6-${{ steps.week.outputs.week }}
+          CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -s || true
 
       # 每次构建存独立 key,restore-keys 前缀取最新;旧条目靠 GitHub 7 天未用/配额 LRU 回收
       - name: Save ccache
@@ -214,4 +193,9 @@ jobs:
           Wired offload runs in the PPE (fw4 flowtable / switchdev / tc); the
           NSS firmware takes the Wi-Fi data path (on by default; \`uci set nss-wifi.general.offload=0\` to disable). Sysupgrade-only, flash over an existing OpenWrt install."
           fi
-          gh release upload "$tag" "out/ppe-nss-redmi-ax6/*" --clobber
+          for attempt in 1 2 3; do
+            gh release upload "$tag" "out/ppe-nss-redmi-ax6/*" --clobber && break
+            [[ $attempt -lt 3 ]] || { echo "::error::release upload failed after $attempt attempts"; exit 1; }
+            echo "::warning::release upload attempt $attempt failed; retrying..."
+            sleep 15
+          done
